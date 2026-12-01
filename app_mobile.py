@@ -9,7 +9,7 @@ from history_db import (
     get_recent_history,
     delete_all_history,
 )
-
+from SkinValidation.skin_validation import validate_skin
 from inference import predict, CLASS_NAMES
 
 # Display-friendly labels; keep CLASS_NAMES unchanged for model indexing and storage.
@@ -404,13 +404,23 @@ if selected_file is not None:
                 use_container_width=True,
             )
 
-        # Only reuse the current result if the uploaded image is unchanged.
+        # Run the two-stage pipeline only when the user clicks Analyze.
         if analyze_clicked:
-            with st.spinner("Running model inference..."):
-                logits = np.asarray(
-                    predict(image),
-                    dtype=np.float64,
-                ).reshape(-1)
+            st.session_state.pop("skinai_last_result", None)
+            st.session_state.pop("skinai_blocked_image_hash", None)
+
+            with st.spinner("Checking whether the image contains skin..."):
+                skin_result = validate_skin(image)
+
+            if skin_result["predicted_class"] == "non_skin":
+                st.session_state["skinai_blocked_image_hash"] = image_hash
+
+            elif skin_result["predicted_class"] == "skin":
+                with st.spinner("Running AK/BCC classification..."):
+                    logits = np.asarray(
+                        predict(image),
+                        dtype=np.float64,
+                    ).reshape(-1)
 
                 if (
                     len(logits) != len(CLASS_NAMES)
@@ -424,17 +434,21 @@ if selected_file is not None:
                 exp_logits = np.exp(shifted)
                 probabilities = exp_logits / exp_logits.sum()
 
+                if (
+                    not np.all(np.isfinite(probabilities))
+                    or probabilities.sum() <= 0
+                ):
+                    raise ValueError("The model returned invalid probabilities.")
+
                 predicted_index = int(np.argmax(probabilities))
                 predicted_class = CLASS_NAMES[predicted_index]
-                confidence = float(
-                    probabilities[predicted_index] * 100
-                )
+                confidence = float(probabilities[predicted_index] * 100)
 
                 save_screening_result(
                     predicted_class=predicted_class,
                     confidence=confidence,
                     probabilities=probabilities.tolist(),
-             )
+                )
 
                 st.session_state["skinai_last_result"] = {
                     "image_hash": image_hash,
@@ -442,7 +456,22 @@ if selected_file is not None:
                     "confidence": confidence,
                     "probabilities": probabilities.tolist(),
                 }
+            else:
+                raise ValueError(
+                    "The skin-validation model returned an unknown class."
+                )
 
+        # Keep the rejection visible on subsequent Streamlit reruns.
+        blocked_hash = st.session_state.get("skinai_blocked_image_hash")
+        if blocked_hash == image_hash:
+            st.divider()
+            st.warning(
+                "This image was classified as non-skin by the experimental "
+                "image-validation model. AK/BCC classification and Grad-CAM "
+                "were not run. Please try a different image."
+            )
+
+        # Only display a prediction belonging to the currently selected image.
         result = st.session_state.get("skinai_last_result")
 
         if result and result.get("image_hash") == image_hash:
@@ -536,11 +565,12 @@ if selected_file is not None:
                 "decisions; consult a qualified healthcare professional."
             )
 
-        elif result:
+        elif result and result.get("image_hash") != image_hash:
             st.caption(
                 "The selected image has changed. Analyze it again "
                 "to generate a new result."
             )
+
 
     except Exception:
         st.error(
